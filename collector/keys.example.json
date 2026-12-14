@@ -1,4 +1,6 @@
 {
   "A": "공공데이터포털 일반 인증키(Decoding)",
-  "B": ""
+  "B": "",
+  "NTFY_TOPIC": "ntfy 앱에서 구독한 주제 이름 (남이 못 맞히게 길게)",
+  "HC_PING_URL": "healthchecks.io 항목의 Ping URL"
 }
