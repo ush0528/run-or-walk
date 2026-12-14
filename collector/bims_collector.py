@@ -9,8 +9,10 @@
   python bims_collector.py run                # 수집 시작 (06~23시에만 호출, 그 외에는 대기)
   python bims_collector.py status             # 오늘 호출 수, 마지막 성공 시각, 파일 크기
   python bims_collector.py backup             # 지난 날짜 폴더를 지금 바로 Google Drive에 백업
+  python bims_collector.py notify             # 알림 시험 (ntfy 시험 메시지 + healthchecks 신호 1회)
+  python bims_collector.py summary            # 어제 요약을 지금 만들어 보내기 (시험용)
 """
-import sys, os, time, concurrent.futures, json, gzip, re, math, shutil, subprocess, urllib.request, urllib.parse, datetime
+import sys, os, time, concurrent.futures, json, gzip, re, math, shutil, subprocess, threading, urllib.request, urllib.parse, datetime
 
 # ==================== 설정 (여기만 고치면 됨) ====================
 # 인증키: keys.local.json 파일에 {"A": "내 키", "B": "팀원 키"} 형식으로 적기 (저장소에 올리지 않음)
@@ -47,13 +49,24 @@ BASE = "http://apis.data.go.kr/6260000/BusanBIMS"
 OUT_DIR = os.path.expanduser("~/storage/shared/BIMS")   # 내장 저장공간/BIMS
 # 자동 백업: rclone에 Google Drive를 "gdrive"라는 이름으로 등록해 두면 매일 지난 날짜 폴더를 올림 (없으면 건너뜀)
 BACKUP_REMOTE = "gdrive:뛸까말까_BIMS"
+# 알림: keys.local.json에 NTFY_TOPIC, HC_PING_URL을 적으면 켜짐 (없으면 알림 없이 수집만 함)
+NTFY_SERVER = os.environ.get("NTFY_SERVER", "https://ntfy.sh")
+SUMMARY_HOUR = 7                 # 매일 이 시각 이후 처음 한 번 어제 요약을 보냄
+HEARTBEAT_SEC = 300              # healthchecks.io에 "살아 있음" 신호를 보내는 간격(초)
+STALL_SEC = 600                  # 수집 시간대에 이만큼 성공한 호출이 없으면 실패 신호
 # ================================================================
 
 # 인증키는 저장소에 올리지 않는다: 같은 폴더의 keys.local.json 또는 환경변수에서 읽음
 _kf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "keys.local.json")
+ALERT_SETTINGS = {"NTFY_TOPIC", "HC_PING_URL"}   # 알림용 비밀 값: KEYS(BIMS 인증키)와 섞이지 않게 따로 읽음
+NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")    # ntfy 앱에서 구독한 주제 이름
+HC_PING_URL = os.environ.get("HC_PING_URL", "")  # healthchecks.io 항목의 Ping URL
 if os.path.exists(_kf):
     with open(_kf, encoding="utf-8") as _f:
-        KEYS.update({k: v for k, v in json.load(_f).items() if v})
+        _loaded = json.load(_f)
+    NTFY_TOPIC = _loaded.get("NTFY_TOPIC") or NTFY_TOPIC
+    HC_PING_URL = _loaded.get("HC_PING_URL") or HC_PING_URL
+    KEYS.update({k: v for k, v in _loaded.items() if v and k not in ALERT_SETTINGS})
 
 # 정류소 목록: 같은 폴더의 stops.json이 있으면 그것을 씀 {"이름": ["bstopid", "키"]}
 _sf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stops.json")
@@ -124,6 +137,126 @@ def log(msg):
     print(line, flush=True)
     with open(os.path.join(day_dir(), "_log.txt"), "a", encoding="utf-8") as f:
         f.write(line + "\n")
+
+
+# ==================== 알림 (ntfy 알림 + healthchecks.io 생존 신호) ====================
+# 알림이 실패해도 수집은 절대 멈추지 않도록 모든 전송은 예외를 삼키고, 신호는 별도 스레드로 보냄
+_STAMP_DIR = os.path.expanduser("~")
+
+
+def _http(url, data=None, headers=None):
+    req = urllib.request.Request(url, data=data, headers=dict({"User-Agent": "bims-collector"}, **(headers or {})))
+    with urllib.request.urlopen(req, timeout=10) as r:
+        r.read()
+
+
+def notify(text, tags=""):
+    """ntfy로 알림 보내기. 주제 이름이 없으면 건너뜀. 성공 여부를 돌려줌"""
+    if not NTFY_TOPIC:
+        return False
+    try:
+        _http(f"{NTFY_SERVER}/{NTFY_TOPIC}", text.encode("utf-8"), {"Tags": tags} if tags else None)
+        return True
+    except Exception as e:
+        log(f"알림 전송 실패: {type(e).__name__}")
+        return False
+
+
+def ping(fail=False):
+    """healthchecks.io에 신호 보내기 (fail=True면 실패 신호). 주소가 없으면 건너뜀"""
+    if not HC_PING_URL:
+        return False
+    try:
+        _http(HC_PING_URL.rstrip("/") + ("/fail" if fail else ""))
+        return True
+    except Exception:
+        return False
+
+
+def rate_ok(name, min_sec):
+    """같은 종류의 알림을 min_sec초 안에 두 번 보내지 않도록 확인하고 시각을 기록"""
+    p = os.path.join(_STAMP_DIR, f".bims_alert_{name}")
+    try:
+        if time.time() - os.path.getmtime(p) < min_sec:
+            return False
+    except OSError:
+        pass
+    try:
+        with open(p, "w") as f:
+            f.write(now().isoformat(timespec="seconds"))
+    except OSError:
+        pass
+    return True
+
+
+def build_summary(day):
+    """지정한 날짜(YYYY-MM-DD)의 수집 결과를 한글 요약으로 만듦"""
+    p = os.path.join(OUT_DIR, day)
+    if not os.path.isdir(p):
+        return f"⚠️ {day} 자료 폴더가 없습니다. 이날은 수집되지 않았습니다."
+    try:
+        with open(os.path.join(p, "_counts.json")) as f:
+            counts = json.load(f)
+    except Exception:
+        counts = {}
+    stop_n = sum(v for k, v in counts.items() if k.endswith(":stopArrByBstopid"))
+    pos_n = sum(v for k, v in counts.items() if k.endswith(":busInfoByRouteId"))
+    size = sum(os.path.getsize(os.path.join(p, fn)) for fn in os.listdir(p))
+    errs = 0
+    for fn in ("_errors.jsonl", "_errors.jsonl.gz"):
+        fp = os.path.join(p, fn)
+        if os.path.exists(fp):
+            opener = gzip.open if fn.endswith(".gz") else open
+            try:
+                with opener(fp, "rt", encoding="utf-8") as f:
+                    errs += sum(1 for _ in f)
+            except Exception:
+                pass
+    expected = len(STOPS) * HOURS_SEC / TARGET_INTERVAL
+    warn = "  ⚠️ 평소보다 적음" if stop_n < expected * 0.8 else ""
+    backup = "완료" if os.path.exists(os.path.join(p, "_backup_ok")) else "⚠️ 아직 안 됨"
+    return (f"{day} 수집 요약\n"
+            f"도착정보 호출 {stop_n:,}회 (예상 약 {int(expected):,}회){warn}\n"
+            f"버스위치 호출 {pos_n:,}회\n"
+            f"파일 {size / 1e6:.0f} MB, 호출 오류 {errs:,}건\n"
+            f"마지막 수집 {counts.get('last_cycle', '기록 없음')}\n"
+            f"Drive 백업 {backup}")
+
+
+def maybe_send_summary():
+    """매일 SUMMARY_HOUR시 이후 처음 한 번, 어제 요약을 보냄 (재시작해도 하루 한 번)"""
+    n = now()
+    if not NTFY_TOPIC or n.hour < SUMMARY_HOUR:
+        return
+    p = os.path.join(_STAMP_DIR, ".bims_summary_date")
+    today = n.strftime("%Y-%m-%d")
+    try:
+        with open(p) as f:
+            if f.read().strip() == today:
+                return
+    except OSError:
+        pass
+    yday = (n - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    if notify(build_summary(yday), "bar_chart"):
+        try:
+            with open(p, "w") as f:
+                f.write(today)
+        except OSError:
+            pass
+
+
+def alerts_tick(st):
+    """수집 반복문에서 계속 불러 주는 함수: 5분마다 생존 신호, 하루 한 번 요약"""
+    t = time.time()
+    if t - st["ping"] >= HEARTBEAT_SEC:
+        st["ping"] = t
+        n = now()
+        stalled = START_HOUR <= n.hour < END_HOUR and t - st["ok"] > STALL_SEC
+        threading.Thread(target=ping, args=(stalled,), daemon=True).start()
+    if t - st["summary"] >= 60:
+        st["summary"] = t
+        threading.Thread(target=maybe_send_summary, daemon=True).start()
+# ================================================================
 
 
 def compress_old_days():
@@ -249,7 +382,11 @@ def run():
     last_hour_log = [-1]
     warned = set()
     compressed_for = None
+    st = {"ping": 0.0, "summary": 0.0, "ok": time.time()}   # 알림 상태: 마지막 신호, 마지막 요약 확인, 마지막 성공 호출
+    if rate_ok("start", 1800):
+        notify(f"수집기 시작 {now():%m/%d %H:%M} (정류소 {len(STOPS)}곳)", "arrow_forward")
     while True:
+        alerts_tick(st)
         n = now()
         if compressed_for != n.date():
             compress_old_days()
@@ -279,6 +416,7 @@ def run():
                                               [{"bstopid": sid} for _, sid in mine]):
                 rec["stop"] = names[params["bstopid"]]
                 append("stopArr", rec)
+                st["ok"] = time.time()
                 routes.update(re.findall(r"<lineid>(\d+)</lineid>", rec["body"]))
         if COLLECT_POSITION and routes:
             piv = adaptive_interval(len(routes), POSITION_KEY, "busInfoByRouteId", counts, POSITION_MIN_INTERVAL)
@@ -342,7 +480,15 @@ def test():
 
 
 def status():
-    print(json.dumps(load_counts(), ensure_ascii=False, indent=1))
+    counts = load_counts()
+    print(json.dumps(counts, ensure_ascii=False, indent=1))
+    try:
+        mins = (now() - datetime.datetime.fromisoformat(counts["last_cycle"])).total_seconds() / 60
+        late = START_HOUR <= now().hour < END_HOUR and mins > 10
+        print(f"마지막 수집: {mins:.0f}분 전" + ("  ⚠️ 10분 넘게 수집이 없습니다" if late else ""))
+    except Exception:
+        print("마지막 수집: 오늘 기록 없음")
+    print(f"알림: ntfy {'설정됨' if NTFY_TOPIC else '없음'}, healthchecks {'설정됨' if HC_PING_URL else '없음'}")
     p = day_dir()
     for fn in sorted(os.listdir(p)):
         print(f"{fn}: {os.path.getsize(os.path.join(p, fn)) / 1e6:.2f} MB")
@@ -362,5 +508,19 @@ if __name__ == "__main__":
         backup_old_days(force="--force" in sys.argv)
     elif cmd == "status":
         status()
+    elif cmd == "notify":
+        print("ntfy 시험 알림:", "보냄" if notify("시험 알림: 수집기 알림이 연결되었습니다", "white_check_mark") else "실패 또는 주제 이름 없음")
+        print("healthchecks 신호:", "보냄" if ping() else "실패 또는 주소 없음")
+    elif cmd == "summary":
+        text = build_summary((now() - datetime.timedelta(days=1)).strftime("%Y-%m-%d"))
+        print(text)
+        print("ntfy:", "보냄" if notify(text, "bar_chart") else "실패 또는 주제 이름 없음")
     else:
-        run()
+        try:
+            run()
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            if rate_ok("crash", 3600):
+                notify(f"⚠️ 수집기가 오류로 종료됨: {type(e).__name__} (60초 뒤 자동 재시작 시도)", "warning")
+            raise
