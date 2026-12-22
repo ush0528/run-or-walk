@@ -12,7 +12,7 @@
   python bims_collector.py notify             # 알림 시험 (ntfy 시험 메시지 + healthchecks 신호 1회)
   python bims_collector.py summary            # 어제 요약을 지금 만들어 보내기 (시험용)
 """
-import sys, os, time, concurrent.futures, json, gzip, re, math, shutil, subprocess, threading, urllib.request, urllib.parse, datetime
+import sys, os, time, concurrent.futures, json, gzip, re, math, shutil, subprocess, threading, urllib.request, urllib.parse, datetime, fcntl
 
 # ==================== 설정 (여기만 고치면 됨) ====================
 # 인증키: keys.local.json 파일에 {"A": "내 키", "B": "팀원 키"} 형식으로 적기 (저장소에 올리지 않음)
@@ -45,6 +45,9 @@ COLLECT_POSITION = True          # 노선별 버스 위치 수집 (간격은 남
 POSITION_MIN_INTERVAL = 15       # 버스 위치 최소 간격(초)
 POSITION_KEY = "A"               # 버스 위치에 쓸 키
 SAFETY_MARGIN = 100              # 한도에서 이만큼 남기고 멈춤
+RATE_LIMIT_PAUSE = 600           # 호출 한도 초과(HTTP 429)를 받으면 이만큼(초) 그 호출을 쉼
+MAINT_RETRY_SEC = 600            # 자정 압축·백업이 실패하면 이만큼(초) 뒤에 다시 시도
+LOCK_PATH = os.path.expanduser("~/.bims_lock")   # 수집기가 하나만 돌도록 하는 잠금 파일
 BASE = "http://apis.data.go.kr/6260000/BusanBIMS"
 OUT_DIR = os.path.expanduser("~/storage/shared/BIMS")   # 내장 저장공간/BIMS
 # 자동 백업: rclone에 Google Drive를 "gdrive"라는 이름으로 등록해 두면 매일 지난 날짜 폴더를 올림 (없으면 건너뜀)
@@ -106,6 +109,40 @@ def plan_interval():
         if n:
             lines.append(f"  간격 {worst}초로 하면 키 {k} 하루 호출 약 {n * HOURS_SEC // worst}번")
     return worst, lines
+
+
+_LOCK_FH = None
+
+
+def acquire_lock():
+    """수집기가 한 개만 돌도록 잠금. 이미 다른 수집기가 돌고 있으면 False.
+    잠금은 프로그램이 끝나면(꺼지거나 죽으면) 저절로 풀림."""
+    global _LOCK_FH
+    fh = open(LOCK_PATH, "a+")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return False
+    fh.seek(0)
+    fh.truncate()
+    fh.write(str(os.getpid()))
+    fh.flush()
+    _LOCK_FH = fh
+    return True
+
+
+def collector_running():
+    """수집기가 돌고 있는지 (잠금이 잡혀 있는지) 확인. 잠금 기능이 없는 옛 버전이 돌고 있으면 False로 보임"""
+    fh = open(LOCK_PATH, "a+")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return True
+    fcntl.flock(fh, fcntl.LOCK_UN)
+    fh.close()
+    return False
 
 
 def day_dir(d=None):
@@ -260,20 +297,34 @@ def alerts_tick(st):
 
 
 def compress_old_days():
+    """지난 날짜의 .jsonl을 .gz로 압축. 파일마다 실패해도 나머지를 계속하고, 실패한 개수를 돌려줌"""
     today = now().strftime("%Y-%m-%d")
+    failed = 0
     if not os.path.isdir(OUT_DIR):
-        return
+        return failed
     for d in sorted(os.listdir(OUT_DIR)):
         p = os.path.join(OUT_DIR, d)
         if d >= today or not os.path.isdir(p):
             continue
         for fn in os.listdir(p):
-            if fn.endswith(".jsonl"):
-                src = os.path.join(p, fn)
-                with open(src, "rb") as a, gzip.open(src + ".gz", "wb") as b:
-                    b.write(a.read())
+            if not fn.endswith(".jsonl"):
+                continue
+            src = os.path.join(p, fn)
+            tmp = src + ".gz.tmp"
+            try:
+                with open(src, "rb") as a, gzip.open(tmp, "wb") as b:
+                    shutil.copyfileobj(a, b, 1024 * 1024)
+                os.replace(tmp, src + ".gz")
                 os.remove(src)
                 log(f"압축 완료 {d}/{fn}.gz")
+            except OSError as e:
+                failed += 1
+                log(f"압축 실패 {d}/{fn}: {e} (잠시 뒤 다시 시도)")
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+    return failed
 
 
 def backup_old_days(force=False):
@@ -316,12 +367,26 @@ def guarded_call(key_name, op, counts, **params):
 
 
 POOL = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+PAUSE_UNTIL = {}                  # 호출 한도 초과(429)를 받은 호출 종류별로 쉬는 시각
+_PAUSE_LOCK = threading.Lock()
+
+
+def _pause_on_429(ck):
+    with _PAUSE_LOCK:
+        if time.time() < PAUSE_UNTIL.get(ck, 0):
+            return
+        PAUSE_UNTIL[ck] = time.time() + RATE_LIMIT_PAUSE
+    log(f"호출 한도 초과(HTTP 429): {ck} 호출을 {RATE_LIMIT_PAUSE // 60}분 쉽니다")
+    if rate_ok("limit429", 3600):
+        notify(f"⚠️ 호출 한도 초과(429): {ck} 호출을 잠시 쉽니다", "warning")
 
 
 def parallel_calls(key_name, op, counts, param_list):
     """여러 호출을 동시에 보냄 (차례로 보내면 한 바퀴가 길어져 간격이 늘어나기 때문).
     호출 수 집계는 보내기 전에 여기서 한 번에 처리."""
     ck = f"{key_name}:{op}"
+    if time.time() < PAUSE_UNTIL.get(ck, 0):
+        return []
     room = DAILY_LIMIT[key_name][op] - SAFETY_MARGIN - counts.get(ck, 0)
     param_list = param_list[:max(0, room)]
     counts[ck] = counts.get(ck, 0) + len(param_list)
@@ -331,6 +396,8 @@ def parallel_calls(key_name, op, counts, param_list):
         try:
             status, body = call(key_name, op, **params)
         except Exception as e:
+            if getattr(e, "code", None) == 429:
+                _pause_on_429(ck)
             return params, {"t": t0.isoformat(timespec="seconds"), "key": key_name, "op": op,
                             "params": params, "err": repr(e)}, False
         return params, {"t": t0.isoformat(timespec="seconds"), "op": op, "params": params,
@@ -382,16 +449,24 @@ def run():
     last_hour_log = [-1]
     warned = set()
     compressed_for = None
+    maint_after = 0.0
     st = {"ping": 0.0, "summary": 0.0, "ok": time.time()}   # 알림 상태: 마지막 신호, 마지막 요약 확인, 마지막 성공 호출
     if rate_ok("start", 1800):
         notify(f"수집기 시작 {now():%m/%d %H:%M} (정류소 {len(STOPS)}곳)", "arrow_forward")
     while True:
         alerts_tick(st)
         n = now()
-        if compressed_for != n.date():
-            compress_old_days()
-            backup_old_days()
-            compressed_for = n.date()
+        if compressed_for != n.date() and time.time() >= maint_after:
+            # 압축·백업이 실패해도 수집기는 끄지 않고, 잠시 뒤 다시 시도
+            try:
+                if compress_old_days() == 0:
+                    backup_old_days()
+                    compressed_for = n.date()
+                else:
+                    maint_after = time.time() + MAINT_RETRY_SEC
+            except Exception as e:
+                log(f"압축·백업 오류 (수집은 계속): {type(e).__name__}: {e}")
+                maint_after = time.time() + MAINT_RETRY_SEC
         if not (START_HOUR <= n.hour < END_HOUR):
             time.sleep(30)
             continue
@@ -489,6 +564,7 @@ def status():
     except Exception:
         print("마지막 수집: 오늘 기록 없음")
     print(f"알림: ntfy {'설정됨' if NTFY_TOPIC else '없음'}, healthchecks {'설정됨' if HC_PING_URL else '없음'}")
+    print("수집기 실행: " + ("예" if collector_running() else "아니오 (잠금 없음: 꺼져 있거나 잠금 기능 이전 버전)"))
     p = day_dir()
     for fn in sorted(os.listdir(p)):
         print(f"{fn}: {os.path.getsize(os.path.join(p, fn)) / 1e6:.2f} MB")
@@ -516,6 +592,9 @@ if __name__ == "__main__":
         print(text)
         print("ntfy:", "보냄" if notify(text, "bar_chart") else "실패 또는 주제 이름 없음")
     else:
+        if not acquire_lock():
+            print(f"{now():%Y-%m-%d %H:%M:%S} 이미 다른 수집기가 실행 중이라 종료합니다 (잠금 {LOCK_PATH})", flush=True)
+            sys.exit(3)
         try:
             run()
         except KeyboardInterrupt:
